@@ -1,0 +1,6 @@
+{
+  "name": "BandNav — Bản đồ OLED cho Mi Band 10 & Oppo Find X8",
+  "description": "Ứng dụng hiển thị bản đồ chỉ đường trực tiếp trên màn hình OLED Mi Band 10, đồng bộ thời gian thực qua Bluetooth và tối ưu cho Oppo Find X8 bản quốc tế.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
