@@ -588,7 +588,7 @@ export default function App() {
             [
               { id: 'map', label: 'Bản đồ & OLED' },
               { id: 'bluetooth', label: 'Cầu nối Bluetooth' },
-              { id: 'oppo', label: 'Oppo Find X8' },
+              { id: 'oppo', label: 'Tạo APK & Oppo' },
             ] as Array<{ id: WorkspaceTab; label: string }>
           ).map((tab) => {
             const active = activeTab === tab.id;
@@ -656,7 +656,7 @@ export default function App() {
           </aside>
 
           {/* Center Focal Anchor: Live Real-World Map */}
-          <section className="order-1 lg:order-2 lg:h-full">
+          <section className="order-1 lg:order-2 min-w-0 min-h-[460px] lg:min-h-0 lg:h-full">
             <LiveMapCanvas
               route={route}
               navState={navState}

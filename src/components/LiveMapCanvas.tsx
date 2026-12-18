@@ -2,15 +2,137 @@ import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   Crosshair,
-  Layers,
   LocateFixed,
+  Moon,
   Pause,
   Play,
   RotateCcw,
+  Satellite,
+  Sun,
 } from 'lucide-react';
 import type { ActiveNavigationState, ComputedRoute, LatLng } from '../types/navigation';
 import { formatDistanceVi, formatDurationVi } from '../utils/vietnamese';
 import { ManeuverGlyph } from './ManeuverGlyph';
+
+type MapThemeStyle = 'street' | 'dark' | 'satellite';
+
+interface TileProviderSpec {
+  url: string;
+  options: L.TileLayerOptions;
+  extraClass?: string;
+}
+
+const TILE_PROVIDERS: Record<MapThemeStyle, TileProviderSpec[]> = {
+  street: [
+    {
+      url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+      options: {
+        subdomains: 'abcd',
+        maxZoom: 20,
+        attribution: '&copy; OpenStreetMap &copy; CARTO',
+      },
+    },
+    {
+      url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      options: {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors',
+      },
+    },
+    {
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+      options: {
+        maxZoom: 19,
+        attribution: '&copy; Esri',
+      },
+    },
+  ],
+  dark: [
+    {
+      url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
+      options: {
+        subdomains: 'abcd',
+        maxZoom: 20,
+        attribution: '&copy; OpenStreetMap &copy; CARTO',
+      },
+      extraClass: 'leaflet-dark-tiles',
+    },
+    {
+      url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      options: {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors',
+      },
+      extraClass: 'leaflet-osm-dark',
+    },
+  ],
+  satellite: [
+    {
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      options: {
+        maxZoom: 19,
+        attribution: '&copy; Esri World Imagery',
+      },
+    },
+    {
+      url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      options: {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors',
+      },
+    },
+  ],
+};
+
+/**
+ * Lightweight local Canvas base grid so the map viewport is always visibly structured
+ * while remote OpenStreetMap/CARTO tiles stream in (or if offline).
+ */
+function createLocalVectorBackdropLayer(isDark: boolean): L.GridLayer {
+  const BackdropLayer = L.GridLayer.extend({
+    createTile(coords: L.Coords) {
+      const tile = document.createElement('canvas');
+      const size = this.getTileSize();
+      tile.width = size.x;
+      tile.height = size.y;
+      const ctx = tile.getContext('2d');
+      if (!ctx) return tile;
+
+      ctx.fillStyle = isDark ? '#11161F' : '#E8ECEF';
+      ctx.fillRect(0, 0, size.x, size.y);
+
+      // Subtle urban block pattern
+      ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.08)' : 'rgba(100, 116, 139, 0.14)';
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= size.x; i += 64) {
+        ctx.beginPath();
+        ctx.moveTo(i, 0);
+        ctx.lineTo(i, size.y);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(0, i);
+        ctx.lineTo(size.x, i);
+        ctx.stroke();
+      }
+
+      // Deterministic subtle road lines across tiles
+      const seed = Math.abs((coords.x * 73856093) ^ (coords.y * 19349663));
+      ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.12)' : 'rgba(255, 255, 255, 0.75)';
+      ctx.lineWidth = 2;
+      const offset = (seed % 120) + 40;
+      ctx.beginPath();
+      ctx.moveTo(0, offset);
+      ctx.lineTo(size.x, (offset + 48) % size.y);
+      ctx.stroke();
+
+      return tile;
+    },
+  });
+  return new (BackdropLayer as unknown as new (opts?: L.GridLayerOptions) => L.GridLayer)({
+    zIndex: 1,
+    opacity: 1,
+  });
+}
 
 interface LiveMapCanvasProps {
   route: ComputedRoute;
@@ -43,23 +165,32 @@ export function LiveMapCanvas({
 }: LiveMapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
+  const backdropLayerRef = useRef<L.GridLayer | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
   const riderMarkerRef = useRef<L.Marker | null>(null);
   const mapClickCbRef = useRef(onMapClickDestination);
 
-  const [mapStyle, setMapStyle] = useState<'dark' | 'light'>('dark');
+  // Default to crisp Daylight Street map (Google-Maps-style visibility in preview)
+  const [mapStyle, setMapStyle] = useState<MapThemeStyle>('street');
+  const [providerIndex, setProviderIndex] = useState<number>(0);
   const [followRider, setFollowRider] = useState<boolean>(true);
 
   useEffect(() => {
     mapClickCbRef.current = onMapClickDestination;
   }, [onMapClickDestination]);
 
+  // Reset provider fallback index whenever user switches map style
+  useEffect(() => {
+    setProviderIndex(0);
+  }, [mapStyle]);
+
   // Initialize Leaflet map once
   useEffect(() => {
-    if (!containerRef.current || mapRef.current) return;
+    const el = containerRef.current;
+    if (!el || mapRef.current) return;
 
-    const map = L.map(containerRef.current, {
+    const map = L.map(el, {
       center: [route.origin.lat, route.origin.lng],
       zoom: 15,
       zoomControl: false,
@@ -67,16 +198,6 @@ export function LiveMapCanvas({
     });
 
     L.control.zoom({ position: 'topright' }).addTo(map);
-
-    const tileLayer = L.tileLayer(
-      'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
-      {
-        subdomains: 'abcd',
-        maxZoom: 20,
-        attribution: '&copy; OpenStreetMap &copy; CARTO',
-      }
-    ).addTo(map);
-
     const routeGroup = L.layerGroup().addTo(map);
 
     map.on('click', (e: L.LeafletMouseEvent) => {
@@ -88,45 +209,75 @@ export function LiveMapCanvas({
     });
 
     mapRef.current = map;
-    tileLayerRef.current = tileLayer;
     routeLayerRef.current = routeGroup;
 
-    // Resize observer so Leaflet tiles never clip on desktop/mobile layout changes
+    // Force layout recalculation after initial paint & on container resize
+    const t1 = window.setTimeout(() => map.invalidateSize(), 60);
+    const t2 = window.setTimeout(() => map.invalidateSize(), 320);
+
     const observer = new ResizeObserver(() => {
       map.invalidateSize();
     });
-    observer.observe(containerRef.current);
+    observer.observe(el);
 
     return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
       observer.disconnect();
       map.remove();
       mapRef.current = null;
+      backdropLayerRef.current = null;
       tileLayerRef.current = null;
       routeLayerRef.current = null;
       riderMarkerRef.current = null;
     };
   }, []);
 
-  // Switch CartoDB Dark Navigation vs Daylight Street tiles
+  // Mount local backdrop + active tile provider with automatic fallback on tile errors
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
+
+    if (backdropLayerRef.current) {
+      map.removeLayer(backdropLayerRef.current);
+    }
+    const backdrop = createLocalVectorBackdropLayer(mapStyle === 'dark');
+    backdrop.addTo(map);
+    backdropLayerRef.current = backdrop;
+
     if (tileLayerRef.current) {
       map.removeLayer(tileLayerRef.current);
     }
-    const url =
-      mapStyle === 'dark'
-        ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
-        : 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
 
-    tileLayerRef.current = L.tileLayer(url, {
-      subdomains: 'abcd',
-      maxZoom: 20,
-      attribution: '&copy; OpenStreetMap &copy; CARTO',
-    }).addTo(map);
-  }, [mapStyle]);
+    const providers = TILE_PROVIDERS[mapStyle];
+    const safeIdx = Math.min(providerIndex, providers.length - 1);
+    const spec = providers[safeIdx];
 
-  // Draw route polyline, origin & destination markers whenever route changes
+    const containerEl = map.getContainer();
+    containerEl.classList.remove('leaflet-dark-tiles', 'leaflet-osm-dark');
+    if (spec.extraClass) {
+      containerEl.classList.add(spec.extraClass);
+    }
+
+    let errorCount = 0;
+    const layer = L.tileLayer(spec.url, {
+      ...spec.options,
+      zIndex: 2,
+    });
+
+    layer.on('tileerror', () => {
+      errorCount += 1;
+      if (errorCount >= 3 && safeIdx < providers.length - 1) {
+        setProviderIndex(safeIdx + 1);
+      }
+    });
+
+    layer.addTo(map);
+    tileLayerRef.current = layer;
+    map.invalidateSize();
+  }, [mapStyle, providerIndex]);
+
+  // Draw route polyline, turn dots, origin & destination markers whenever route changes
   useEffect(() => {
     const map = mapRef.current;
     const group = routeLayerRef.current;
@@ -135,46 +286,61 @@ export function LiveMapCanvas({
     group.clearLayers();
     const latLngs: L.LatLngExpression[] = route.coordinates.map((c) => [c.lat, c.lng]);
 
-    // Outer casing
+    // Deep blue navigation route casing (familiar Google Maps style)
     L.polyline(latLngs, {
-      color: '#0EA5E9',
+      color: '#1D4ED8',
       weight: 9,
-      opacity: 0.25,
+      opacity: 0.9,
       lineCap: 'round',
       lineJoin: 'round',
     }).addTo(group);
 
-    // Core navigation line
+    // Bright inner navigation route fill
     L.polyline(latLngs, {
       color: '#38BDF8',
-      weight: 4.5,
-      opacity: 0.95,
+      weight: 5,
+      opacity: 1,
       lineCap: 'round',
       lineJoin: 'round',
     }).addTo(group);
 
-    // Origin dot
+    // Subtle waypoint dots at upcoming turn locations
+    route.steps.slice(1, -1).forEach((step) => {
+      L.circleMarker([step.location.lat, step.location.lng], {
+        radius: 4.5,
+        color: '#1D4ED8',
+        weight: 2,
+        fillColor: '#FFFFFF',
+        fillOpacity: 1,
+      }).addTo(group);
+    });
+
+    // Origin marker
     const originIcon = L.divIcon({
       className: '',
-      iconSize: [16, 16],
-      iconAnchor: [8, 8],
-      html: `<div style="width:16px;height:16px;border-radius:999px;background:#10B981;border:3px solid #090B0E;box-shadow:0 0 0 2px rgba(16,185,129,0.45);"></div>`,
+      iconSize: [18, 18],
+      iconAnchor: [9, 9],
+      html: `<div style="width:18px;height:18px;border-radius:999px;background:#10B981;border:3px solid #FFFFFF;box-shadow:0 2px 10px rgba(0,0,0,0.45);"></div>`,
     });
-    L.marker([route.origin.lat, route.origin.lng], { icon: originIcon }).addTo(group);
+    L.marker([route.origin.lat, route.origin.lng], { icon: originIcon })
+      .bindTooltip(route.originName, { direction: 'top', offset: [0, -8] })
+      .addTo(group);
 
     // Destination pin
     const destIcon = L.divIcon({
       className: '',
-      iconSize: [22, 22],
-      iconAnchor: [11, 11],
-      html: `<div style="width:22px;height:22px;border-radius:999px;background:#EF4444;border:3px solid #FFFFFF;box-shadow:0 4px 12px rgba(0,0,0,0.45);"></div>`,
+      iconSize: [26, 26],
+      iconAnchor: [13, 13],
+      html: `<div style="width:26px;height:26px;border-radius:999px;background:#EF4444;border:3px solid #FFFFFF;box-shadow:0 4px 14px rgba(0,0,0,0.5);display:flex;align-items:center;justify-content:center;"><div style="width:7px;height:7px;border-radius:999px;background:#FFFFFF;"></div></div>`,
     });
-    L.marker([route.destination.lat, route.destination.lng], { icon: destIcon }).addTo(group);
+    L.marker([route.destination.lat, route.destination.lng], { icon: destIcon })
+      .bindTooltip(route.destinationName, { direction: 'top', offset: [0, -10] })
+      .addTo(group);
 
     // Fit map cleanly to the computed route
     if (latLngs.length >= 2) {
       const bounds = L.latLngBounds(latLngs);
-      map.fitBounds(bounds, { padding: [56, 56], maxZoom: 16 });
+      map.fitBounds(bounds, { padding: [64, 72], maxZoom: 16 });
     }
   }, [route]);
 
@@ -184,20 +350,20 @@ export function LiveMapCanvas({
     if (!map) return;
 
     const riderHtml = `
-      <div style="width:32px;height:32px;display:flex;align-items:center;justify-content:center;transform:rotate(${Math.round(
+      <div style="width:36px;height:36px;display:flex;align-items:center;justify-content:center;transform:rotate(${Math.round(
         navState.headingDeg
       )}deg);transition:transform 180ms linear;">
-        <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
-          <circle cx="14" cy="14" r="12" fill="rgba(56,189,248,0.22)" />
-          <path d="M14 4L21.5 21.5L14 17.5L6.5 21.5L14 4Z" fill="#FFFFFF" stroke="#0284C7" stroke-width="2" stroke-linejoin="round" />
+        <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
+          <circle cx="16" cy="16" r="14" fill="rgba(29,78,216,0.28)" />
+          <path d="M16 4L25 25L16 20.5L7 25L16 4Z" fill="#2563EB" stroke="#FFFFFF" stroke-width="2.4" stroke-linejoin="round" />
         </svg>
       </div>
     `;
 
     const icon = L.divIcon({
       className: '',
-      iconSize: [32, 32],
-      iconAnchor: [16, 16],
+      iconSize: [36, 36],
+      iconAnchor: [18, 18],
       html: riderHtml,
     });
 
@@ -232,14 +398,18 @@ export function LiveMapCanvas({
   };
 
   return (
-    <div className="relative w-full h-[460px] lg:h-full bg-[#0B0E14] overflow-hidden">
-      {/* Leaflet Mount Container */}
-      <div ref={containerRef} className="w-full h-full z-0" />
+    <div className="relative w-full h-[500px] min-h-[460px] lg:h-full bg-[#131922] overflow-hidden">
+      {/* Leaflet Mount Container with guaranteed explicit dimensions */}
+      <div
+        ref={containerRef}
+        className="absolute inset-0 w-full h-full z-0"
+        aria-label="Bản đồ dẫn đường tương tác trực tiếp"
+      />
 
-      {/* Top Floating Turn Banner (Mirrors Oppo Find X8 Navigation Head-Up Banner) */}
-      <div className="absolute top-4 left-4 right-16 z-[400] pointer-events-none">
-        <div className="pointer-events-auto max-w-md bg-[#0E131B]/92 backdrop-blur-md border border-white/10 rounded-2xl px-4 py-3 shadow-xl flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-xl bg-sky-500/20 border border-sky-400/30 flex items-center justify-center text-sky-300 shrink-0">
+      {/* Top Floating Turn Banner (Mirrors Oppo Find X8 Google Maps Head-Up Banner) */}
+      <div className="absolute top-3.5 left-3.5 right-16 z-[400] pointer-events-none">
+        <div className="pointer-events-auto max-w-md bg-[#0E131B]/94 backdrop-blur-md border border-white/12 rounded-2xl px-4 py-3 shadow-2xl flex items-center gap-3.5">
+          <div className="w-11 h-11 rounded-xl bg-sky-500/20 border border-sky-400/35 flex items-center justify-center text-sky-300 shrink-0">
             <ManeuverGlyph type={navState.currentManeuver} className="w-6 h-6" />
           </div>
           <div className="min-w-0 flex-1">
@@ -247,7 +417,7 @@ export function LiveMapCanvas({
               <span className="text-lg font-bold font-mono tabular-nums text-white">
                 {formatDistanceVi(navState.distanceToNextTurnMeters)}
               </span>
-              <span className="text-xs text-slate-400 truncate">
+              <span className="text-xs text-slate-300 truncate">
                 {navState.currentInstruction}
               </span>
             </div>
@@ -264,24 +434,55 @@ export function LiveMapCanvas({
         </div>
       </div>
 
-      {/* Right-Side Compact Map Utility Buttons */}
+      {/* Right-Side Compact Map Style & Recenter Controls */}
       <div className="absolute top-28 right-3 z-[400] flex flex-col gap-2">
-        <button
-          type="button"
-          onClick={() => setMapStyle((s) => (s === 'dark' ? 'light' : 'dark'))}
-          title={mapStyle === 'dark' ? 'Chuyển sang bản đồ ban ngày' : 'Chuyển sang bản đồ ban đêm'}
-          className="w-9 h-9 rounded-lg bg-[#131720]/95 border border-white/10 text-slate-200 hover:bg-[#1E2431] flex items-center justify-center shadow-lg transition-colors"
-        >
-          <Layers className="w-4 h-4" />
-        </button>
+        <div className="flex flex-col bg-[#131720]/95 border border-white/12 rounded-lg overflow-hidden shadow-lg">
+          <button
+            type="button"
+            onClick={() => setMapStyle('street')}
+            title="Bản đồ đường phố sáng (chuẩn Google Maps)"
+            className={`w-9 h-9 flex items-center justify-center transition-colors border-b border-white/10 ${
+              mapStyle === 'street'
+                ? 'bg-sky-500/25 text-sky-300'
+                : 'text-slate-300 hover:bg-[#1E2431]'
+            }`}
+          >
+            <Sun className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setMapStyle('dark')}
+            title="Bản đồ chế độ ban đêm"
+            className={`w-9 h-9 flex items-center justify-center transition-colors border-b border-white/10 ${
+              mapStyle === 'dark'
+                ? 'bg-sky-500/25 text-sky-300'
+                : 'text-slate-300 hover:bg-[#1E2431]'
+            }`}
+          >
+            <Moon className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setMapStyle('satellite')}
+            title="Bản đồ vệ tinh"
+            className={`w-9 h-9 flex items-center justify-center transition-colors ${
+              mapStyle === 'satellite'
+                ? 'bg-sky-500/25 text-sky-300'
+                : 'text-slate-300 hover:bg-[#1E2431]'
+            }`}
+          >
+            <Satellite className="w-4 h-4" />
+          </button>
+        </div>
+
         <button
           type="button"
           onClick={handleRecenter}
           title="Đưa tâm bản đồ về vị trí đang đi"
           className={`w-9 h-9 rounded-lg border flex items-center justify-center shadow-lg transition-colors ${
             followRider
-              ? 'bg-sky-500/20 border-sky-400/40 text-sky-300'
-              : 'bg-[#131720]/95 border-white/10 text-slate-200 hover:bg-[#1E2431]'
+              ? 'bg-sky-500/25 border-sky-400/45 text-sky-300'
+              : 'bg-[#131720]/95 border-white/12 text-slate-200 hover:bg-[#1E2431]'
           }`}
         >
           <Crosshair className="w-4 h-4" />
@@ -290,14 +491,14 @@ export function LiveMapCanvas({
 
       {/* GPS Error Notice */}
       {gpsError && (
-        <div className="absolute bottom-24 left-4 right-4 z-[400] max-w-md mx-auto bg-amber-950/90 border border-amber-500/30 text-amber-200 text-xs px-3.5 py-2 rounded-xl backdrop-blur-md">
+        <div className="absolute bottom-28 left-4 right-4 z-[400] max-w-md mx-auto bg-amber-950/92 border border-amber-500/35 text-amber-200 text-xs px-3.5 py-2 rounded-xl backdrop-blur-md">
           {gpsError}
         </div>
       )}
 
       {/* Bottom Floating Live GPS & Drive Simulation Dock */}
       <div className="absolute bottom-4 left-4 right-4 z-[400]">
-        <div className="max-w-2xl mx-auto bg-[#0E131B]/94 backdrop-blur-md border border-white/10 rounded-2xl px-4 py-3 shadow-2xl">
+        <div className="max-w-2xl mx-auto bg-[#0E131B]/94 backdrop-blur-md border border-white/12 rounded-2xl px-4 py-3 shadow-2xl">
           <div className="flex flex-wrap items-center justify-between gap-3">
             {/* Play / Pause & Reset */}
             <div className="flex items-center gap-2">
@@ -376,7 +577,7 @@ export function LiveMapCanvas({
               aria-label="Kéo để xem trước lộ trình trên Mi Band 10"
               className="flex-1 h-1.5 accent-sky-400 bg-slate-800 rounded-lg cursor-pointer"
             />
-            <span className="text-[11px] text-slate-500 hidden sm:inline whitespace-nowrap">
+            <span className="text-[11px] text-slate-400 hidden sm:inline whitespace-nowrap">
               Chạm bản đồ để đổi điểm đến
             </span>
           </div>

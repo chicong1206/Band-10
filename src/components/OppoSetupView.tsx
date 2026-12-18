@@ -1,5 +1,20 @@
-import { useEffect, useState } from 'react';
-import { Check, Code2, Copy, Download, ShieldCheck, Smartphone } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  Code2,
+  Copy,
+  Download,
+  FileCode2,
+  FolderArchive,
+  GitBranch,
+  Loader2,
+  ShieldCheck,
+  Smartphone,
+} from 'lucide-react';
+import {
+  buildAndroidProjectFiles,
+  downloadAndroidApkProjectZip,
+} from '../utils/androidProjectZip';
 
 interface ChecklistStep {
   id: string;
@@ -46,67 +61,6 @@ const OPPO_FIND_X8_CHECKLIST: ChecklistStep[] = [
   },
 ];
 
-const KOTLIN_BRIDGE_CODE = `// GoogleMapsMiBandBridge.kt — Cầu nối miễn phí Google Maps -> Mi Band 10 cho Oppo Find X8 (ColorOS 15)
-package com.bandnav.freebridge
-
-import android.app.Notification
-import android.bluetooth.BluetoothGatt
-import android.bluetooth.BluetoothGattCharacteristic
-import android.service.notification.NotificationListenerService
-import android.service.notification.StatusBarNotification
-import java.util.UUID
-
-class GoogleMapsMiBandBridge : NotificationListenerService() {
-
-    companion object {
-        const val GMAPS_PKG = "com.google.android.apps.maps"
-        val ANS_SERVICE_UUID: UUID = UUID.fromString("00001811-0000-1000-8000-00805f9b34fb")
-        val NEW_ALERT_CHAR_UUID: UUID = UUID.fromString("00002a46-0000-1000-8000-00805f9b34fb")
-    }
-
-    private var activeGatt: BluetoothGatt? = null
-    private var lastSentSignature: String = ""
-
-    override fun onNotificationPosted(sbn: StatusBarNotification) {
-        if (sbn.packageName != GMAPS_PKG) return
-        val extras = sbn.notification.extras ?: return
-
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
-        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
-        if (title.isEmpty() && text.isEmpty()) return
-
-        // Gộp chỉ dẫn và khử dấu tiếng Việt nếu cần cho firmware Mi Band 10
-        val payloadText = "$title | $text" + if (subText.isNotEmpty()) " ($subText)" else ""
-        if (payloadText == lastSentSignature) return
-        lastSentSignature = payloadText
-
-        sendToMiBand10(stripVietnamese(payloadText).take(48))
-    }
-
-    private fun sendToMiBand10(cleanMessage: String) {
-        val gatt = activeGatt ?: return
-        val service = gatt.getService(ANS_SERVICE_UUID) ?: return
-        val characteristic = service.getCharacteristic(NEW_ALERT_CHAR_UUID) ?: return
-
-        val msgBytes = cleanMessage.toByteArray(Charsets.UTF_8)
-        val frame = ByteArray(2 + msgBytes.size)
-        frame[0] = 0x05 // Category: Navigation / SMS Alert trên Xiaomi Smart Band
-        frame[1] = 0x01 // Alert count
-        System.arraycopy(msgBytes, 0, frame, 2, msgBytes.size)
-
-        characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        gatt.writeCharacteristic(characteristic, frame, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
-    }
-
-    private fun stripVietnamese(input: String): String {
-        val normalized = java.text.Normalizer.normalize(input, java.text.Normalizer.Form.NFD)
-        return normalized.replace("\\\\p{InCombiningDiacriticalMarks}+".toRegex(), "")
-            .replace('đ', 'd').replace('Đ', 'D')
-    }
-}
-`;
-
 const STORAGE_KEY = 'bandnav_oppo_find_x8_checklist_v1';
 
 export function OppoSetupView() {
@@ -119,7 +73,34 @@ export function OppoSetupView() {
     }
     return ['oppo-notification-access'];
   });
-  const [copied, setCopied] = useState(false);
+
+  // APK Android Project Builder Configuration
+  const [appName, setAppName] = useState('BandNav Mi Band 10');
+  const [packageName, setPackageName] = useState('com.bandnav.freebridge');
+  const [webAppUrl, setWebAppUrl] = useState(() =>
+    typeof window !== 'undefined' ? window.location.origin : ''
+  );
+  const [stripVietnameseByDefault, setStripVietnameseByDefault] = useState(true);
+  const [selectedFilePath, setSelectedFilePath] = useState<string>(
+    '.github/workflows/build-apk.yml'
+  );
+  const [isExportingZip, setIsExportingZip] = useState(false);
+  const [exportSuccessName, setExportSuccessName] = useState<string | null>(null);
+  const [copiedFile, setCopiedFile] = useState(false);
+
+  const projectFiles = useMemo(
+    () =>
+      buildAndroidProjectFiles({
+        appName,
+        packageName,
+        webAppUrl,
+        stripVietnameseByDefault,
+      }),
+    [appName, packageName, webAppUrl, stripVietnameseByDefault]
+  );
+
+  const activeFile =
+    projectFiles.find((f) => f.path === selectedFilePath) ?? projectFiles[0];
 
   useEffect(() => {
     try {
@@ -135,24 +116,30 @@ export function OppoSetupView() {
     );
   };
 
-  const handleCopyCode = async () => {
+  const handleDownloadApkZip = async () => {
+    setIsExportingZip(true);
+    setExportSuccessName(null);
     try {
-      await navigator.clipboard.writeText(KOTLIN_BRIDGE_CODE);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Ignore clipboard error
+      const fileName = await downloadAndroidApkProjectZip({
+        appName,
+        packageName,
+        webAppUrl,
+        stripVietnameseByDefault,
+      });
+      setExportSuccessName(fileName);
+    } finally {
+      setIsExportingZip(false);
     }
   };
 
-  const handleDownloadCode = () => {
-    const blob = new Blob([KOTLIN_BRIDGE_CODE], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'GoogleMapsMiBandBridge.kt';
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleCopyActiveFile = async () => {
+    try {
+      await navigator.clipboard.writeText(activeFile.content);
+      setCopiedFile(true);
+      window.setTimeout(() => setCopiedFile(false), 1800);
+    } catch {
+      // Ignore clipboard error
+    }
   };
 
   const completedCount = checkedIds.length;
@@ -160,71 +147,226 @@ export function OppoSetupView() {
 
   return (
     <div className="space-y-6">
-      {/* Architecture Overview Banner */}
-      <section className="bg-[#11151C] border border-white/[0.08] rounded-2xl p-6">
+      {/* Section 1: Android APK Project Builder & Exporter */}
+      <section className="bg-[#11151C] border border-white/[0.08] rounded-2xl p-6 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1.5">
             <h2 className="text-lg font-semibold text-white flex items-center gap-2">
-              <Smartphone className="w-5 h-5 text-sky-400" />
-              Tương thích Oppo Find X8 Bản Quốc Tế (ColorOS 15 · Android 15)
+              <FolderArchive className="w-5 h-5 text-sky-400" />
+              Xuất gói dự án Android 15 để tạo file APK cho Oppo Find X8
             </h2>
             <p className="text-sm text-slate-400 max-w-3xl">
-              Hoạt động theo đúng cơ chế của G-Navigation nhưng hoàn toàn miễn phí: Bạn chỉ cần mở
-              Google Maps trên Oppo Find X8 và chọn điểm đến — cầu nối sẽ tự đọc chỉ dẫn thời gian
-              thực và đồng bộ qua Bluetooth 5.4 lên màn hình OLED của Mi Band 10.
+              Môi trường trình duyệt web không có sẵn trình biên dịch Android SDK để xuất trực tiếp
+              file nhị phân <span className="font-mono text-slate-200">.apk</span>, vì vậy công cụ
+              này đóng gói trọn bộ dự án Kotlin + Gradle 8.7 kèm sẵn{' '}
+              <span className="text-sky-300 font-medium">GitHub Actions tạo file .apk tự động</span>{' '}
+              (không cần cài Android Studio).
             </p>
           </div>
-          <div className="text-left lg:text-right shrink-0">
-            <div className="text-xs text-slate-400">Tiến độ tối ưu ColorOS 15</div>
-            <div className="text-xl font-bold font-mono tabular-nums text-emerald-400 mt-0.5">
-              {completedCount}/{totalCount} bước hoàn tất
-            </div>
+
+          <button
+            type="button"
+            onClick={handleDownloadApkZip}
+            disabled={isExportingZip}
+            className="inline-flex items-center justify-center gap-2 px-5 py-3 text-xs font-semibold rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-slate-950 transition-colors whitespace-nowrap shrink-0"
+          >
+            {isExportingZip ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Đang đóng gói dự án...
+              </>
+            ) : (
+              <>
+                <Download className="w-4 h-4" />
+                Tải gói tạo file APK (.zip)
+              </>
+            )}
+          </button>
+        </div>
+
+        {exportSuccessName && (
+          <div className="px-4 py-3 rounded-xl bg-emerald-500/12 border border-emerald-400/30 text-xs text-emerald-200 flex items-center justify-between gap-3">
+            <span>
+              Đã tải xong <strong className="font-mono">{exportSuccessName}</strong> ({projectFiles.length}{' '}
+              tệp mã nguồn Android 15). Làm theo 1 trong 2 cách bên dưới để lấy file{' '}
+              <span className="font-mono">app-debug.apk</span>.
+            </span>
+          </div>
+        )}
+
+        {/* Custom APK Configuration Form */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 pt-2 border-t border-white/[0.07]">
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">
+              Tên ứng dụng hiển thị trên Oppo Find X8
+            </label>
+            <input
+              type="text"
+              value={appName}
+              onChange={(e) => setAppName(e.target.value)}
+              className="w-full px-3 py-2 text-xs bg-[#161B24] border border-white/10 focus:border-sky-400/60 focus:outline-none rounded-xl text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">
+              Mã gói Android (Application ID)
+            </label>
+            <input
+              type="text"
+              value={packageName}
+              onChange={(e) => setPackageName(e.target.value)}
+              className="w-full px-3 py-2 text-xs font-mono bg-[#161B24] border border-white/10 focus:border-sky-400/60 focus:outline-none rounded-xl text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">
+              URL bản đồ WebView tích hợp trong APK
+            </label>
+            <input
+              type="text"
+              value={webAppUrl}
+              onChange={(e) => setWebAppUrl(e.target.value)}
+              className="w-full px-3 py-2 text-xs font-mono bg-[#161B24] border border-white/10 focus:border-sky-400/60 focus:outline-none rounded-xl text-white"
+            />
           </div>
         </div>
 
-        {/* 3-Step Signal Flow */}
-        <div className="mt-6 pt-5 border-t border-white/[0.07] grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div className="p-4 rounded-xl bg-[#151A23] border border-white/[0.06]">
-            <div className="text-xs font-semibold text-sky-300">
-              Bước 1 · Google Maps trên Oppo Find X8
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => setStripVietnameseByDefault((v) => !v)}
+            className="inline-flex items-center gap-2.5 text-xs text-slate-300 hover:text-white transition-colors"
+          >
+            <span
+              className={`w-4 h-4 rounded flex items-center justify-center border ${
+                stripVietnameseByDefault
+                  ? 'bg-emerald-500 border-emerald-400 text-slate-950'
+                  : 'bg-[#0F1218] border-white/20 text-transparent'
+              }`}
+            >
+              <Check className="w-3 h-3" strokeWidth={3} />
+            </span>
+            Mặc định khử dấu tiếng Việt khi gửi thông báo Google Maps qua BLE tới Mi Band 10
+          </button>
+
+          <span className="text-xs text-slate-500 font-mono tabular-nums">
+            Android 15 (SDK 35) · Min SDK 26 · Kotlin 2.0 · {projectFiles.length} tệp
+          </span>
+        </div>
+
+        {/* 2 Ways to Build the Real APK */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-white/[0.07]">
+          <div className="p-4 rounded-xl bg-[#151A23] border border-white/[0.06] space-y-1.5">
+            <div className="text-xs font-semibold text-sky-300 flex items-center gap-1.5">
+              <GitBranch className="w-3.5 h-3.5" />
+              Cách 1 · Build APK tự động trên GitHub (Không cần PC)
             </div>
-            <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-              Mở Google Maps (hoặc bấm nút &quot;Mở Google Maps&quot; trong tab Bản đồ). Google Maps
-              phát thông báo chỉ đường liên tục trên thanh trạng thái ColorOS 15.
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Giải nén file ZIP và đẩy lên 1 repo GitHub miễn phí → mở tab{' '}
+              <strong className="text-slate-200">Actions</strong> → workflow{' '}
+              <span className="font-mono text-slate-200">Build BandNav Mi Band 10 APK</span> tự biên
+              dịch trong ~2 phút và xuất thẳng file{' '}
+              <span className="font-mono text-emerald-300">app-debug.apk</span> tải về cài ngay trên
+              Oppo Find X8.
             </p>
           </div>
-          <div className="p-4 rounded-xl bg-[#151A23] border border-white/[0.06]">
-            <div className="text-xs font-semibold text-emerald-300">
-              Bước 2 · Phân tích & Nén gói BLE
+
+          <div className="p-4 rounded-xl bg-[#151A23] border border-white/[0.06] space-y-1.5">
+            <div className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
+              <Code2 className="w-3.5 h-3.5" />
+              Cách 2 · Biên dịch bằng Android Studio trên máy tính
             </div>
-            <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-              Trích xuất hướng rẽ (12 loại mũi tên), khoảng cách, tên đường không dấu và tuyến
-              vector thu gọn — không tốn phí API, không cần mua gói Pro.
-            </p>
-          </div>
-          <div className="p-4 rounded-xl bg-[#151A23] border border-white/[0.06]">
-            <div className="text-xs font-semibold text-slate-100">
-              Bước 3 · Hiển thị OLED & Rung Mi Band 10
-            </div>
-            <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-              Đẩy thẳng qua Bluetooth 5.4 lên màn hình 1.72&quot; AMOLED đen thuần tiết kiệm pin, tự
-              động rung cảnh báo ở mốc 200 m và 50 m trước ngã rẽ.
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Mở thư mục giải nén bằng Android Studio → chọn{' '}
+              <strong className="text-slate-200">Build → Build APK(s)</strong> (hoặc chạy{' '}
+              <span className="font-mono text-slate-200">gradle assembleDebug</span>) để lấy file{' '}
+              <span className="font-mono text-emerald-300">app-debug.apk</span> và chép sang Oppo
+              Find X8.
             </p>
           </div>
         </div>
       </section>
 
-      {/* Interactive ColorOS 15 Checklist */}
+      {/* Section 2: Interactive Android Project File Inspector */}
+      <section className="bg-[#11151C] border border-white/[0.08] rounded-2xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+              <FileCode2 className="w-4 h-4 text-sky-400" />
+              Xem trước mã nguồn gói Android APK ({projectFiles.length} tệp)
+            </h3>
+            <p className="text-xs text-slate-400 mt-0.5">{activeFile.description}</p>
+          </div>
+          <button
+            type="button"
+            onClick={handleCopyActiveFile}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-[#1A202B] hover:bg-[#232B3A] text-slate-200 border border-white/10 transition-colors whitespace-nowrap"
+          >
+            {copiedFile ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                Đã sao chép
+              </>
+            ) : (
+              <>
+                <Copy className="w-3.5 h-3.5" />
+                Sao chép tệp này
+              </>
+            )}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-[270px_1fr]">
+          {/* File Tree Sidebar */}
+          <div className="border-b lg:border-b-0 lg:border-r border-white/[0.07] bg-[#0D1016] p-2.5 space-y-1 max-h-[420px] overflow-y-auto">
+            {projectFiles.map((file) => {
+              const active = file.path === activeFile.path;
+              const shortLabel = file.path.split('/').pop() ?? file.path;
+              return (
+                <button
+                  key={file.path}
+                  type="button"
+                  onClick={() => setSelectedFilePath(file.path)}
+                  className={`w-full text-left px-3 py-2 rounded-lg transition-colors ${
+                    active
+                      ? 'bg-sky-500/15 text-sky-300 border border-sky-400/30'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04] border border-transparent'
+                  }`}
+                >
+                  <div className="text-xs font-mono font-medium truncate">{shortLabel}</div>
+                  <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5">
+                    {file.path}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Code Viewer */}
+          <pre className="p-4 bg-[#090B0E] overflow-auto max-h-[420px] text-xs font-mono text-slate-300 leading-relaxed">
+            <code>{activeFile.content}</code>
+          </pre>
+        </div>
+      </section>
+
+      {/* Section 3: Interactive ColorOS 15 Checklist */}
       <section className="bg-[#11151C] border border-white/[0.08] rounded-2xl p-6 space-y-4">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-semibold text-white flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-emerald-400" />
-              Danh sách thiết lập chống ngủ nền trên Oppo Find X8
+              Thiết lập sau khi cài APK trên Oppo Find X8 (ColorOS 15 Global)
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              Đánh dấu từng mục sau khi thiết lập trên điện thoại của bạn (tự động lưu trạng thái).
+              Thực hiện đủ 5 bước này để ColorOS 15 không tự tắt cầu nối Bluetooth khi mở Google
+              Maps.
             </p>
+          </div>
+          <div className="text-xs font-mono tabular-nums text-emerald-400 flex items-center gap-1.5 shrink-0">
+            <Smartphone className="w-3.5 h-3.5" />
+            {completedCount}/{totalCount} bước hoàn tất
           </div>
         </div>
 
@@ -266,53 +408,6 @@ export function OppoSetupView() {
             );
           })}
         </div>
-      </section>
-
-      {/* Open Source Free Android Kotlin Bridge Snippet */}
-      <section className="bg-[#11151C] border border-white/[0.08] rounded-2xl p-6 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h3 className="text-base font-semibold text-white flex items-center gap-2">
-              <Code2 className="w-4 h-4 text-sky-400" />
-              Mã nguồn Android Notification Bridge miễn phí cho Oppo Find X8
-            </h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Dịch vụ nền Kotlin đọc trực tiếp thông báo từ ứng dụng Google Maps gốc
-              (com.google.android.apps.maps) và gửi qua BLE tới Mi Band 10.
-            </p>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleCopyCode}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl bg-[#1A202B] hover:bg-[#232B3A] text-slate-200 border border-white/10 transition-colors whitespace-nowrap"
-            >
-              {copied ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                  Đã sao chép
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  Sao chép mã
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={handleDownloadCode}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 transition-colors whitespace-nowrap"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Tải file .kt
-            </button>
-          </div>
-        </div>
-
-        <pre className="p-4 rounded-xl bg-[#090B0E] border border-white/[0.07] overflow-x-auto text-xs font-mono text-slate-300 leading-relaxed">
-          <code>{KOTLIN_BRIDGE_CODE}</code>
-        </pre>
       </section>
     </div>
   );
